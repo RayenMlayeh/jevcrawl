@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
+import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -73,11 +77,23 @@ async def _read_capped(response: httpx.Response) -> bytes:
 class Fetcher:
     """Fetches pages with one shared HTTP client."""
 
-    def __init__(self, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        client: httpx.AsyncClient | None = None,
+        request_delay: float = 0.0,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
             http2=True, follow_redirects=True, max_redirects=5, timeout=TIMEOUT, headers=HEADERS
         )
+        self._request_delay = request_delay
+        self._clock = clock
+        self._sleep = sleep
+        self._host_locks: dict[str, asyncio.Lock] = {}
+        self._next_allowed: dict[str, float] = {}
 
     async def __aenter__(self) -> Fetcher:
         return self
@@ -90,8 +106,25 @@ class Fetcher:
         if self._owns_client:
             await self._client.aclose()
 
+    async def _wait_for_host(self, url: str) -> None:
+        if self._request_delay <= 0:
+            return
+        host = urlsplit(url).netloc.lower()
+        if not host:
+            return
+        lock = self._host_locks.setdefault(host, asyncio.Lock())
+        async with lock:
+            now = self._clock()
+            allowed_at = self._next_allowed.get(host, now)
+            wait = allowed_at - now
+            if wait > 0:
+                await self._sleep(wait)
+                now = self._clock()
+            self._next_allowed[host] = now + self._request_delay
+
     async def fetch(self, url: str) -> FetchResult:
         """Fetch one HTML page. Never raises for network or HTTP problems."""
+        await self._wait_for_host(url)
         try:
             async with self._client.stream("GET", url) as response:
                 final_url = str(response.url)
@@ -113,6 +146,7 @@ class Fetcher:
 
     async def fetch_raw(self, url: str) -> bytes | None:
         """GET any file (robots.txt, sitemap.xml); its body on HTTP 200, else None."""
+        await self._wait_for_host(url)
         try:
             async with self._client.stream("GET", url) as response:
                 return await _read_capped(response) if response.status_code == 200 else None

@@ -1,5 +1,8 @@
 """Fetcher behaviour: redirects, decoding, size cap, errors; robots.txt is never consulted."""
 
+import asyncio
+from itertools import pairwise
+
 import httpx
 
 from jevcrawl.fetch.http import MAX_BODY_BYTES, USER_AGENT, Fetcher, decode_body
@@ -84,3 +87,62 @@ def test_decode_prefers_header_then_meta_then_utf8():
     assert decode_body("café".encode(), "text/html") == "café"
     assert "�" in decode_body(latin, "text/html")  # invalid utf-8 is replaced, not raised
     assert decode_body(b"abc", "text/html; charset=nonsense") == "abc"
+
+
+async def test_request_delay_spaces_same_host_and_does_not_delay_other_hosts(respx_mock):
+    other = "https://other.example"
+    timestamps: dict[str, list[float]] = {"a": [], "b": []}
+    now = 100.0
+    sleeps: list[float] = []
+
+    def clock() -> float:
+        return now
+
+    async def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    respx_mock.get(url__startswith=f"{BASE}/page").mock(
+        side_effect=lambda req: (
+            timestamps["a"].append(now),
+            httpx.Response(200, content=b"<p>a</p>", headers=HTML),
+        )[1]
+    )
+    respx_mock.get(url__startswith=f"{other}/page").mock(
+        side_effect=lambda req: (
+            timestamps["b"].append(now),
+            httpx.Response(200, content=b"<p>b</p>", headers=HTML),
+        )[1]
+    )
+
+    async with Fetcher(request_delay=0.5, clock=clock, sleep=fake_sleep) as fetcher:
+        await fetcher.fetch(f"{BASE}/page1")
+        await fetcher.fetch(f"{other}/page1")
+        assert sleeps == []
+        await asyncio.gather(
+            fetcher.fetch(f"{BASE}/page2"),
+            fetcher.fetch(f"{BASE}/page3"),
+        )
+
+    assert len(timestamps["a"]) == 3
+    for earlier, later in pairwise(timestamps["a"]):
+        assert later - earlier >= 0.5
+    assert timestamps["b"] == [100.0]
+    assert sleeps == [0.5, 0.5]
+
+
+async def test_zero_request_delay_never_sleeps(respx_mock):
+    mount_site(respx_mock)
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    async with Fetcher(request_delay=0.0, sleep=fake_sleep) as fetcher:
+        await asyncio.gather(
+            fetcher.fetch(BASE + "/help/returns"),
+            fetcher.fetch(BASE + "/help/returns"),
+        )
+
+    assert sleeps == []
