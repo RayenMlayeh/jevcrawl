@@ -84,3 +84,42 @@ def test_decode_prefers_header_then_meta_then_utf8():
     assert decode_body("café".encode(), "text/html") == "café"
     assert "�" in decode_body(latin, "text/html")  # invalid utf-8 is replaced, not raised
     assert decode_body(b"abc", "text/html; charset=nonsense") == "abc"
+
+
+async def test_ssrf_blocks_private_and_obfuscated_targets(respx_mock):
+    blocked = [
+        "file:///etc/passwd",
+        "http://127.0.0.1/",
+        "http://0.0.0.0/",
+        "http://100.64.0.1/",
+        "http://169.254.169.254/latest/",
+        "http://[::1]/",
+        "http://[::ffff:127.0.0.1]/",
+        "http://[64:ff9b::127.0.0.1]/",
+        "http://[2002:7f00:0001::]/",
+        "http://0177.0.0.1/",
+        "http://2130706433/",
+        "http://user@help.example.com/",
+        "http://help.example.com\\@127.0.0.1/",
+        "http://localhost/",
+    ]
+    async with Fetcher() as fetcher:
+        for bad in blocked:
+            res = await fetcher.fetch(bad)
+            assert res.error == "blocked_url", bad
+            assert await fetcher.fetch_raw(bad) is None
+
+
+async def test_ssrf_blocks_redirect_to_metadata(respx_mock):
+    respx_mock.get(f"{BASE}/ssrf-redir").mock(
+        return_value=httpx.Response(302, headers={"location": "http://169.254.169.254/latest/"})
+    )
+    meta = respx_mock.get("http://169.254.169.254/latest/").mock(
+        return_value=httpx.Response(200, text="secret")
+    )
+    async with Fetcher() as fetcher:
+        result = await fetcher.fetch(f"{BASE}/ssrf-redir")
+        raw = await fetcher.fetch_raw(f"{BASE}/ssrf-redir")
+    assert result.error == "blocked_url"
+    assert raw is None
+    assert meta.call_count == 0

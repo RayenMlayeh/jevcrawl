@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from urllib.parse import urljoin
 
 import httpx
 
 from jevcrawl import REPO_URL, __version__
+from jevcrawl.fetch.ssrf import REDIRECT_STATUSES, BlockedURLError, validate_public_url
 from jevcrawl.log import get_logger
 
 log = get_logger("fetch")
@@ -16,6 +18,7 @@ USER_AGENT = f"jevcrawl/{__version__} (+{REPO_URL})"
 HEADERS = {"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"}
 HTML_TYPES = frozenset({"text/html", "application/xhtml+xml"})
 MAX_BODY_BYTES = 5 * 1024 * 1024
+MAX_REDIRECTS = 5
 TIMEOUT = 15.0
 
 _HEADER_CHARSET = re.compile(r"charset\s*=\s*[\"']?([\w.:-]+)", re.IGNORECASE)
@@ -76,7 +79,7 @@ class Fetcher:
     def __init__(self, client: httpx.AsyncClient | None = None) -> None:
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
-            http2=True, follow_redirects=True, max_redirects=5, timeout=TIMEOUT, headers=HEADERS
+            http2=True, follow_redirects=False, max_redirects=5, timeout=TIMEOUT, headers=HEADERS
         )
 
     async def __aenter__(self) -> Fetcher:
@@ -91,30 +94,57 @@ class Fetcher:
             await self._client.aclose()
 
     async def fetch(self, url: str) -> FetchResult:
-        """Fetch one HTML page. Never raises for network or HTTP problems."""
+        """Fetch one HTML page, validating the initial URL and every redirect hop."""
+        current = url
         try:
-            async with self._client.stream("GET", url) as response:
-                final_url = str(response.url)
-                content_type = response.headers.get("content-type")
-                if response.status_code != 200:
-                    return FetchResult(url, final_url, response.status_code,
-                                       error=f"http_{response.status_code}")  # fmt: skip
-                if _media_type(content_type) not in HTML_TYPES:
-                    return FetchResult(url, final_url, 200, content_type=content_type,
-                                       error="non_html")  # fmt: skip
-                body = await _read_capped(response)
+            for _ in range(MAX_REDIRECTS + 1):
+                validate_public_url(current)
+                async with self._client.stream(
+                    "GET", current, follow_redirects=False
+                ) as response:
+                    if response.status_code in REDIRECT_STATUSES:
+                        location = response.headers.get("location")
+                        if not location:
+                            return FetchResult(url, current, response.status_code, error="network")
+                        current = urljoin(current, location)
+                        continue
+                    final_url = str(response.url)
+                    content_type = response.headers.get("content-type")
+                    if response.status_code != 200:
+                        return FetchResult(url, final_url, response.status_code,
+                                           error=f"http_{response.status_code}")  # fmt: skip
+                    if _media_type(content_type) not in HTML_TYPES:
+                        return FetchResult(url, final_url, 200, content_type=content_type,
+                                           error="non_html")  # fmt: skip
+                    body = await _read_capped(response)
+                    html = decode_body(body, content_type)
+                    return FetchResult(url, final_url, 200, html, content_type)
+            return FetchResult(url, current, error="too_many_redirects")
+        except BlockedURLError as exc:
+            log.info("blocked URL %s: %s", current, exc)
+            return FetchResult(url, current, error="blocked_url")
         except httpx.TooManyRedirects:
             return FetchResult(url, url, error="too_many_redirects")
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             log.info("request to %s failed: %s", url, type(exc).__name__)
             return FetchResult(url, url, error="network")
-        html = decode_body(body, content_type)
-        return FetchResult(url, final_url, 200, html, content_type)
 
     async def fetch_raw(self, url: str) -> bytes | None:
-        """GET any file (robots.txt, sitemap.xml); its body on HTTP 200, else None."""
+        """GET any public file (robots.txt, sitemap.xml); its body on HTTP 200, else None."""
+        current = url
         try:
-            async with self._client.stream("GET", url) as response:
-                return await _read_capped(response) if response.status_code == 200 else None
-        except (httpx.HTTPError, httpx.InvalidURL):
+            for _ in range(MAX_REDIRECTS + 1):
+                validate_public_url(current)
+                async with self._client.stream(
+                    "GET", current, follow_redirects=False
+                ) as response:
+                    if response.status_code in REDIRECT_STATUSES:
+                        location = response.headers.get("location")
+                        if not location:
+                            return None
+                        current = urljoin(current, location)
+                        continue
+                    return await _read_capped(response) if response.status_code == 200 else None
+            return None
+        except (BlockedURLError, httpx.HTTPError, httpx.InvalidURL):
             return None

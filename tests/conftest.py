@@ -1,4 +1,5 @@
 import os
+import socket
 
 import pytest
 
@@ -15,6 +16,7 @@ ENV_VARS = (
     "JEVCRAWL_CACHE_DIR",
     "JEVCRAWL_RESPECT_ROBOTS",
     "JEVCRAWL_RENDER_JS",
+    "JEVCRAWL_ALLOW_PRIVATE_URLS",
 )
 
 
@@ -24,6 +26,14 @@ def isolated_environment(monkeypatch):
     for name in ENV_VARS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(loop_module, "START_RETRY_DELAYS", (0.0, 0.0))  # keep the retries
+    orig_getaddrinfo = socket.getaddrinfo
+
+    def _fake_getaddrinfo(host, port, *args, **kwargs):
+        if host == "help.example.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", port or 0))]
+        return orig_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
 
 
 @pytest.fixture
