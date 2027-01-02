@@ -39,7 +39,7 @@ class Session:
     def __init__(self, config: Config) -> None:
         config.cache_dir.mkdir(parents=True, exist_ok=True)
         self.config = config
-        self.fetcher = Fetcher()
+        self.fetcher = Fetcher(request_delay=config.request_delay)
         self.robots = Robots(self.fetcher)  # also read for sitemaps when robots are not respected
         self.renderer = make_renderer(config)
         self.renders_left = config.max_js_renders

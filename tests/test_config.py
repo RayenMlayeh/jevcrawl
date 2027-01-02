@@ -107,3 +107,12 @@ def test_respect_robots_is_on_unless_switched_off():
 def test_render_js_is_on_unless_switched_off():
     assert load_config(env={}).render_js is True
     assert load_config(env={"JEVCRAWL_RENDER_JS": "0"}).render_js is False
+
+
+def test_request_delay_defaults_to_zero_and_parses_non_negative_float():
+    assert load_config(env={}).request_delay == 0.0
+    assert load_config(env={"JEVCRAWL_REQUEST_DELAY": "  "}).request_delay == 0.0
+    assert load_config(env={"JEVCRAWL_REQUEST_DELAY": "0.25"}).request_delay == 0.25
+    for bad in ("-0.1", "abc", "nan", "inf"):
+        with pytest.raises(ValueError):
+            load_config(env={"JEVCRAWL_REQUEST_DELAY": bad})
